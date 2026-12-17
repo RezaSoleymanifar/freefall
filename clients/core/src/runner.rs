@@ -3,6 +3,7 @@
 //! ```text
 //! freefall-windows --fake [--brain ws://127.0.0.1:8765/v1/session] [--text "..."]
 //!                  [--mode dry-run|background|drive] [--private NAME] [--seconds N]
+//!                  [--stay SECONDS]
 //! ```
 //!
 //! Dry-run is the default. `--fake` uses the fake backends (fixture frame,
@@ -33,6 +34,20 @@ pub struct Args {
     /// Accept the recipients the run names without being asked (real runs
     /// ask in the terminal before the first frame).
     pub yes: bool,
+    /// Seconds to hold the session open with no task of its own, so an MCP
+    /// `freefall_observe`/`freefall_act` driver (or the app) can use this
+    /// client's captures, element table and input. 0: connection check only.
+    pub stay: u64,
+}
+
+impl Args {
+    /// A run with no task and no stay only checks the connection: the fake
+    /// backends stand in, so no screen backend (on Wayland the share dialog)
+    /// is opened and no frame is sent. --stay is not one: it holds the
+    /// session for a driver that reads this client's real captures.
+    pub fn connection_check(&self) -> bool {
+        self.text.is_none() && self.stay == 0
+    }
 }
 
 pub fn parse_args(args: &[String]) -> Result<Args, String> {
@@ -44,6 +59,7 @@ pub fn parse_args(args: &[String]) -> Result<Args, String> {
         fake: false,
         seconds: 30,
         yes: false,
+        stay: 0,
     };
     let mut it = args.iter();
     while let Some(flag) = it.next() {
@@ -54,6 +70,7 @@ pub fn parse_args(args: &[String]) -> Result<Args, String> {
             "--mode" => a.mode = Mode::parse(&value()?).ok_or("mode is dry-run, background, guide or drive")?,
             "--private" => a.private = Some(value()?),
             "--seconds" => a.seconds = value()?.parse().map_err(|_| "seconds must be a number")?,
+            "--stay" => a.stay = value()?.parse().map_err(|_| "stay must be a number of seconds")?,
             "--fake" => a.fake = true,
             "--yes" => a.yes = true,
             "--help" | "-h" => return Err(USAGE.into()),
@@ -79,10 +96,15 @@ pub fn parse_args(args: &[String]) -> Result<Args, String> {
     if a.text.as_ref().is_some_and(|text| text.trim().is_empty()) {
         return Err("--text needs a non-empty request".into());
     }
+    if a.stay > 0 && a.text.is_some() {
+        // The session would be busy with the client's own task, which is the
+        // exact case an outside driver cannot use.
+        return Err("--stay holds the session open for another driver; drop --text".into());
+    }
     Ok(a)
 }
 
-pub const USAGE: &str = "usage: --fake [--brain URL] [--text TEXT] [--mode dry-run|background|guide] [--private NAME] [--seconds N] [--yes]";
+pub const USAGE: &str = "usage: --fake [--brain URL] [--text TEXT] [--mode dry-run|background|guide] [--private NAME] [--seconds N] [--yes] [--stay SECONDS]";
 
 /// The fake app instance `--private` binds to in fake runs.
 pub const FAKE_TARGET: TargetBinding = TargetBinding {
@@ -247,11 +269,12 @@ pub fn run_with_output(
     // No request, no frame: a bare launch (the Linux menu entry, the Windows
     // Start menu check) only checks the connection and sends no frame. The
     // binaries give such a run the fake backends, so no screen backend (on
-    // Wayland, the screen-share dialog) is even opened.
-    let Some(text) = &a.text else {
+    // Wayland, the screen-share dialog) is even opened. --stay still sends
+    // frames: it holds the session for a driver that reads them.
+    if a.connection_check() {
         output(NO_SCREEN_SENT.into());
         return Ok(());
-    };
+    }
     // Real runs: the user accepts the recipients before the first frame.
     if let Some(gate) = &mut hooks.consent {
         // A brain on another machine receives the screen itself.
@@ -268,9 +291,18 @@ pub fn run_with_output(
         // no trace: the run exited 0 with nothing on screen (#793).
         output("first capture sent no frame".into());
     }
-    c.send_text(text)?;
-    let start = Instant::now();
-    let outcome = wait_for_task(&mut c, Duration::from_secs(a.seconds), || start.elapsed());
+    let outcome = match &a.text {
+        None => {
+            output(format!("staying connected for {} s (MCP can drive this session)", a.stay));
+            let start = Instant::now();
+            stay_connected(&mut c, Duration::from_secs(a.stay), || start.elapsed())
+        }
+        Some(text) => {
+            c.send_text(text)?;
+            let start = Instant::now();
+            wait_for_task(&mut c, Duration::from_secs(a.seconds), || start.elapsed())
+        }
+    };
     // Exit: let go of anything the agent still holds (the Drop does it too,
     // for error paths; this one reports what was released).
     let released = c.release_input();
@@ -368,6 +400,39 @@ fn wait_for_task<T: Transport>(
         }
     }
     Err(TASK_TIMEOUT.into())
+}
+
+/// Hold the session open with no task of its own, so another driver (the MCP
+/// `freefall_observe`/`freefall_act` tools, the app) can use this client's
+/// captures, element table and input. Frames keep flowing about once a
+/// second like they do while a task runs, and Esc twice still stops
+/// everything. Ends `Ok` when the budget runs out — staying that long was
+/// the goal, not a timeout.
+fn stay_connected<T: Transport>(
+    c: &mut Client<T>,
+    budget: Duration,
+    mut elapsed: impl FnMut() -> Duration,
+) -> Result<(), String> {
+    let mut last_frame = Duration::ZERO;
+    loop {
+        let remaining = budget.saturating_sub(elapsed());
+        if remaining.is_zero() {
+            return Ok(());
+        }
+        c.poll_user()?;
+        if c.stopped() {
+            return Ok(());
+        }
+        c.pump(remaining.min(Duration::from_millis(100)))?;
+        if c.stopped() {
+            return Ok(()); // Esc twice while a batch ran
+        }
+        let now = elapsed();
+        if now.saturating_sub(last_frame) >= Duration::from_secs(1) {
+            c.capture_once()?;
+            last_frame = elapsed();
+        }
+    }
 }
 
 #[cfg(test)]
@@ -748,6 +813,68 @@ mod tests {
         check(&["stopped"], 2, Err("task stopped".into()), 1);
         check(&["active"], 1, Err(TASK_TIMEOUT.into()), 1);
         check(&["active", "done"], 2, Ok(()), 2);
+    }
+
+    #[test]
+    fn stay_keeps_pumping_capturing_and_answering_until_the_budget() {
+        use crate::protocol::{encode, ev};
+        use crate::transport::{Incoming, mem_pair};
+        use serde_json::json;
+
+        let (transport, mut brain) = mem_pair();
+        let (backends, h) = fakes::backends(Some(FAKE_TARGET));
+        let mut cfg = ClientConfig::new("test");
+        cfg.scope = CaptureScope::Private {
+            display: 1,
+            binding: FAKE_TARGET,
+            name: "Fixture".into(),
+        };
+        let mut c = Client::new(cfg, transport, backends);
+        let created = json!({"session": "s_1", "brain": "test"});
+        brain
+            .send_text(encode(ev::SESSION_CREATED, Some("s_1"), 0.0, 1, &created))
+            .unwrap();
+        c.start(Duration::from_secs(1)).unwrap();
+        c.capture_once().unwrap();
+        // An MCP-style act batch arrives while the client is staying: the
+        // command runs and its result goes back on the same socket.
+        let cmds = json!({"cmds": [{"cmd_id": "c1", "line": "note \"x\""}]});
+        brain
+            .send_text(encode(ev::COMMANDS, Some("s_1"), 1.0, 2, &cmds))
+            .unwrap();
+        let budget = Duration::from_secs(3);
+        // elapsed() is read at the top of the loop, for the refresh check,
+        // and to record last_frame: seconds 1 and 2 each refresh once.
+        let mut clock = [0, 1, 1, 1, 2, 2, 3].into_iter().map(Duration::from_secs);
+        let outcome = stay_connected(&mut c, budget, || clock.next().unwrap_or(budget));
+        assert_eq!(outcome, Ok(()));
+        // One grab per second of staying, plus the one before it.
+        assert_eq!(*h.grabs.borrow(), 3);
+        let mut replies = Vec::new();
+        while let Ok(Some(incoming)) = brain.recv(Duration::ZERO) {
+            if let Incoming::Text(t) = incoming {
+                replies.push(t);
+            }
+        }
+        assert!(replies.iter().any(|r| r.contains("computer.command.results") && r.contains("c1")));
+    }
+
+    #[test]
+    fn stay_is_only_for_a_client_with_no_task_of_its_own() {
+        assert_eq!(parse_args(&s(&["--fake", "--stay", "60"])).unwrap().stay, 60);
+        assert!(parse_args(&s(&["--text", "hi", "--stay", "60"])).is_err());
+        assert!(parse_args(&s(&["--stay"])).is_err());
+        assert_eq!(parse_args(&s(&["--fake"])).unwrap().stay, 0);
+    }
+
+    /// The platform binaries pick fake backends for a bare connection check;
+    /// a stay run is not one — a driver reads its real captures (#163).
+    #[test]
+    fn a_stay_run_is_not_a_connection_check() {
+        assert!(parse_args(&s(&["--fake"])).unwrap().connection_check());
+        assert!(parse_args(&s(&[])).unwrap().connection_check());
+        assert!(!parse_args(&s(&["--stay", "60"])).unwrap().connection_check());
+        assert!(!parse_args(&s(&["--text", "hi"])).unwrap().connection_check());
     }
 
     #[test]

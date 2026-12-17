@@ -40,7 +40,7 @@ headless binaries refuse it).
 
 ```
 freefall-linux [--brain URL] [--text TEXT] [--mode dry-run|background|guide] [--private NAME|pid:N]
-               [--max-width N]
+               [--max-width N] [--stay SECONDS]
 ```
 
 Screenshots are scaled down by a whole factor to at most 1920 px wide.
@@ -50,6 +50,10 @@ screenshot on a small GPU or the CPU; `--max-width 1280` sends 960 px on a
 1920-wide screen and answers much sooner (public #1225). The brain gives a
 model server on this computer up to 300 s per read, and a timeout with one
 names this flag.
+
+`--stay` holds the session open with no task of its own so an MCP driver
+(`freefall_observe`/`freefall_act`) can use it; see the Windows client's
+README for details — both binaries share the runner.
 
 | Part | X11 | Wayland |
 |---|---|---|
