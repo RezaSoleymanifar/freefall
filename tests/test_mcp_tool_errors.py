@@ -19,6 +19,7 @@ from test_server import client
 BAD_CALLS = [
     ("freefall_run_task", {"text": ""}),
     ("freefall_run_task", {"text": "x", "provider": "bogus:y"}),
+    ("freefall_run_task", {"text": "x", "live": True, "decider": "local"}),
     ("freefall_act", {"lines": []}),
     ("freefall_act", {"lines": ["bogus"]}),
     ("freefall_task_status", {"id": 999}),

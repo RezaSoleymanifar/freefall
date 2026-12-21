@@ -158,21 +158,31 @@ def build(bridge=None, host="127.0.0.1", port=8766, *, http=False):
         provider: Annotated[
             str | None,
             Field(
-                description="Planner model spec such as 'openrouter:vendor/model'; only one the brain's config allows. "
-                "Omit for its default."
+                description="Planner model spec such as 'openrouter:vendor/model' (with live: the Live model spec); "
+                "only one the brain's config allows. Omit for its default."
             ),
         ] = None,
         decider: Annotated[
             str | None,
             Field(
                 description="Decision model spec for safety and done checks; only one the brain's config allows. "
-                "Omit for its default."
+                "Omit for its default; not with live."
             ),
         ] = None,
+        live: Annotated[
+            bool,
+            Field(
+                description="True: hand the task to Live mode as a typed turn, starting Live if it is off. "
+                "Models that take no typed turns (full duplex) refuse."
+            ),
+        ] = False,
     ) -> dict:
         """Start a task in `mode`, or in the app's current mode (Background by default; dry-run
-        without the app). Poll freefall_task_status with task_id. Drive needs explicit app consent."""
-        return await bridge.call("run_task", text=text, mode=mode, provider=provider, decider=decider)
+        without the app). Poll freefall_task_status with task_id. Drive needs explicit app consent.
+        With `live`, the realtime Live model works on it as if the user had said it; the task's
+        `live` field carries its transcript and tool calls, and freefall_stop ends Live."""
+        args = dict(text=text, mode=mode, provider=provider, decider=decider)
+        return await bridge.call("run_task", **args, **({"live": True} if live else {}))
 
     @m.tool()
     async def freefall_task_status(
@@ -183,14 +193,16 @@ def build(bridge=None, host="127.0.0.1", port=8766, *, http=False):
         "completed", "stopped", or null while running). Treat the id as an opaque number. After a reconnect, a brain restart
         or an upgrade an earlier id may be unknown; then its outcome is unavailable, so check
         what actually happened before submitting the task again. An unknown id never answers
-        for another task."""
+        for another task. A live task also has `live`: whether the Live model is still on it
+        (`busy`) and its log (transcripts, tool calls with results, delegate notes)."""
         return await bridge.call("task_status", id=id)
 
     @m.tool()
     async def freefall_tasks() -> list[dict]:
         """List this session's active, queued, done and stopped tasks. Each has `outcome`:
         "needs_input" (done on a question for the user: bring it back to them), "completed",
-        "stopped", or null while active or queued."""
+        "stopped", or null while active or queued. A live task's `live` shows only its newest
+        log entries."""
         return await bridge.call("tasks")
 
     @m.tool()
@@ -230,7 +242,8 @@ def build(bridge=None, host="127.0.0.1", port=8766, *, http=False):
 
     @m.tool()
     async def freefall_stop() -> dict:
-        """Cancel the current task and pending commands. A fresh frame is required to resume."""
+        """Cancel the current task and pending commands, and end Live mode if it is on (its usage
+        summary comes back as `live`). A fresh frame is required to resume."""
         return await bridge.call("stop")
 
     @m.tool()

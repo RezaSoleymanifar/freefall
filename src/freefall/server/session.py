@@ -55,6 +55,7 @@ WARM_VENDORS = {"chatgpt", "codex"}
 TASK_HISTORY = 6  # earlier requests and how they ended, for follow-ups ("that game", "under that")
 HISTORY_TTL_S = 30 * 60  # an earlier task is context for half an hour
 MAX_MEMORY_CHARS = 2000
+MAX_LIVE_TEXT = 4000  # one typed Live turn (MCP run_task with live)
 
 
 class LiveStartError(ValueError):
@@ -317,6 +318,9 @@ class Session:
         self.warming = None  # the chosen provider getting ready (warm_provider)
         self.display = 0
         self.live = None
+        # Tasks an MCP driver handed to Live as typed turns, and the Live
+        # session whose log holds each (start_live_task).
+        self.live_turns = {}
         # Live start attempts so far: a late stop of an older Live reports its
         # end only when no newer attempt came since (live_stop, public #1374).
         self.live_starts = 0
@@ -927,7 +931,7 @@ class Session:
             origin="user" if t.id in self.user_tasks else "model",
         )
 
-    def describe_mcp(self, t):
+    def describe_mcp(self, t, live_events=None):
         """`describe` plus `outcome`, for MCP clients only (the app's
         task.updated schema stays as it is): how a finished task ended.
         "needs_input" when its last run ended on a question to the user (a
@@ -935,6 +939,8 @@ class Session:
         not read the task as done. "completed", "stopped", and None while it
         is active or queued. state, notes and task_id are unchanged."""
         d = self.describe(t)
+        if t.id in self.live_turns:
+            d.update(self.describe_live(t, d["state"], live_events))
         if d["state"] == "stopped":
             d["outcome"] = "stopped"
         elif d["state"] == "done":
@@ -942,6 +948,14 @@ class Session:
         else:
             d["outcome"] = None
         return d
+
+    def describe_live(self, t, state, limit=None):
+        """A task handed to Live (start_live_task): `live` holds the model,
+        whether it is still on the task, and the log of its turn (transcripts,
+        tool calls with results, delegate notes). The store keeps it queued
+        while it runs, so the state reads active until it is done."""
+        agent = self.live_turns[t.id]
+        return dict(state="active" if state == "queued" else state, live=agent.turn_report(t.id, limit))
 
     async def publish_tasks(self, completed=None, candidate=None):
         if self.ws is None:
@@ -1681,6 +1695,7 @@ class Session:
                 # Live act/draw/delegate tools, not the one calling stop (the
                 # Live `task stop` tool runs this and must finish it).
                 tools = self.live.cancel_tools()
+                self.live.end_turn(stopped=True)
             self.fresh_after = self.clock.now()
             for job in (self.transcription, self.job):
                 if job and not job.done() and job != asyncio.current_task():
@@ -1762,7 +1777,7 @@ class Session:
                 out.update(await self.observed_elements(f))
                 return out
             case "tasks":
-                return [self.describe_mcp(t) for t in self.tasks.list()]
+                return [self.describe_mcp(t, live_events=3) for t in self.tasks.list()]
             case "task_status":
                 t = self.tasks.get(args["id"])
                 if t is None:
@@ -1777,10 +1792,11 @@ class Session:
                 self.mode = args["mode"]
                 return dict(mode=self.mode)
             case "stop":
-                await self.stop()
-                return dict(stopped=True)
+                return await self.stop_all()
             case "run_task":
                 args.pop("user", None)
+                if args.pop("live", None):
+                    return await self.start_live_task(**args)
                 # The caller names where frames go only within what the user
                 # configured (public #957): anything else is refused, never
                 # swapped for another backend.
@@ -1810,22 +1826,71 @@ class Session:
                 finally:
                     await self.label("Listening")
             case "decide":
-                # The newest frames go to the decider's model: the menu bar
-                # shows Thinking meanwhile, not idle (#108). A running task
-                # keeps its own label.
-                before = self.status
-                thinking = before == "Listening"
-                if thinking:
-                    await self.label("Thinking")
-                try:
-                    await self.fresh()
-                    answers = await get_decider(self.cfg.decider, self.cfg).decide(
-                        [Question(**q) for q in args["questions"]],
-                        images=self.ring.latest(),
-                    )
-                finally:
-                    if thinking and self.status == "Thinking":
-                        await self.label(before)
-                return [asdict(a) for a in answers]
+                return await self.decide(args["questions"])
             case _:
                 raise ValueError("unknown operation")
+
+    async def decide(self, questions):
+        """MCP decide. The newest frames go to the decider's model: the menu
+        bar shows Thinking meanwhile, not idle (#108). A running task keeps
+        its own label."""
+        before = self.status
+        thinking = before == "Listening"
+        if thinking:
+            await self.label("Thinking")
+        try:
+            await self.fresh()
+            answers = await get_decider(self.cfg.decider, self.cfg).decide(
+                [Question(**q) for q in questions],
+                images=self.ring.latest(),
+            )
+        finally:
+            if thinking and self.status == "Thinking":
+                await self.label(before)
+        return [asdict(a) for a in answers]
+
+    async def start_live_task(self, text, mode=None, provider=None, decider=None):
+        """MCP run_task with live: the task goes to the Live model as a typed
+        turn, as if the user had said it, and is tracked like any task.
+        Starts Live with `provider` (a Live model spec) when it is off."""
+        if decider is not None:
+            raise ValueError("a live task uses the brain's decider; leave decider out")
+        if not isinstance(text, str) or not text.strip() or len(text) > MAX_LIVE_TEXT:
+            raise ValueError(f"a live task needs text (1 to {MAX_LIVE_TEXT} characters)")
+        if mode is not None:
+            self.idle()
+            self.validate_mode(mode)
+            self.mode = mode
+        started = self.live is None
+        if started:
+            await self.live_start(provider)  # refusals (egress, no key) raise LiveStartError
+        agent = self.live
+        if agent is None:
+            raise ValueError("live mode did not start")
+        try:
+            if provider is not None and provider != agent.backend.name:
+                raise ValueError(f"Live is already on with {agent.backend.name}; freefall_stop it to switch")
+            agent.check_typed()
+        except ValueError:
+            if started:
+                await self.live_stop()
+            raise
+        text = text.strip()
+        t = self.tasks.add(text)
+        self.live_turns[t.id] = agent
+        try:
+            await agent.say(text, t.id)
+        except Exception:
+            self.stopped.add(t.id)
+            self.tasks.done(t.id)
+            raise
+        await self.publish_tasks()
+        return self.describe_mcp(t)
+
+    async def stop_all(self):
+        """MCP stop: the current task and pending commands, and Live with its
+        typed task when it is on (its usage summary comes back as `live`)."""
+        await self.stop()
+        summary = self.live.summary() if self.live is not None else None
+        await self.live_stop()
+        return dict(stopped=True, live=summary)
