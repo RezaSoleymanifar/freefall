@@ -371,12 +371,12 @@ Tools:
 | Tool | What it does |
 |---|---|
 | `freefall_observe` | Latest screen frame plus label, mode and tasks |
-| `freefall_run_task` | Start a task (`text`, `mode`, optional `provider` and `decider`); returns a task id |
-| `freefall_task_status`, `freefall_tasks` | Follow one task or list them |
+| `freefall_run_task` | Start a task (`text`, `mode`, optional `provider` and `decider`; `live` hands it to Live mode as a typed turn); returns a task id |
+| `freefall_task_status`, `freefall_tasks` | Follow one task or list them; a live task carries its transcript and tool calls |
 | `freefall_act` | Send command lines, validated and passed through the safety gate |
 | `freefall_decide` | Ask the decision model typed questions about the current frame |
 | `freefall_point` | Hand one mouse step (`Click the "Apply" button`) to the optional pointer lane |
-| `freefall_stop` | Stop the planner and cancel pending commands |
+| `freefall_stop` | Stop the planner, cancel pending commands and end Live mode |
 | `freefall_set_mode` | Switch between `dry-run`, `background`, `drive` and `guide` while idle |
 
 Run `freefall serve` with the app connected and the MCP server drives the app through the same brain. With no app connected, it captures the screen itself and runs in dry-run only.

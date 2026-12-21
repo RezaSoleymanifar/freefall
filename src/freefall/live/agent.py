@@ -17,8 +17,8 @@ from __future__ import annotations
 import asyncio
 import json
 import re
-import sys
 import time
+from collections import deque
 from dataclasses import dataclass, field
 from io import BytesIO
 from typing import Any
@@ -29,18 +29,30 @@ from .. import draw
 from ..audio.utterance import is_stop
 from ..commands import POINTER, VERB_ALIASES, Command, Rejected, parse_line
 from ..decide.base import Question
+from ..platforms import local_platform, resolve_platform
 from ..types import Frame, ToolSpec
 from .base import PER_MINUTE, LiveBackend, LiveEvent, Usage
 from .resolve import Found, Resolver
 
-LIVE_PROMPT = f"""You are Freefall, a voice and screen assistant on the user's {"Windows PC" if sys.platform == "win32" else "Mac"}. You hear the user live and see their screen as a video (about one frame per second; the newest frame is the current screen).
+DEVICE_NAMES = {"macos": "Mac", "windows": "Windows PC", "linux": "Linux computer"}
+
+
+def live_prompt(platform: str) -> str:
+    """The Live system prompt for the client's OS (platforms.py): its name
+    and the select-all shortcut the model writes."""
+    return LIVE_PROMPT_TEMPLATE.replace("{device}", DEVICE_NAMES[platform]).replace(
+        "{mod}", "cmd" if platform == "macos" else "ctrl"
+    )
+
+
+LIVE_PROMPT_TEMPLATE = """You are Freefall, a voice and screen assistant on the user's {device}. You hear the user live and see their screen as a video (about one frame per second; the newest frame is the current screen).
 
 Act with tools as soon as the request is clear, even mid-sentence; harmless steps need no permission. Keep spoken replies to a few words and never read out coordinates.
 
 Tools:
 - act(lines): run Freefall command lines in order, one per item:
     click @"target"    double @"target"    move @"target"    scroll @"target" 0 5
-    type "text"        press enter         press {"ctrl" if sys.platform == "win32" else "cmd"}+a       wait 300
+    type "text"        press enter         press {mod}+a       wait 300
   @"target" is a short description of a visible element ("search field", "Search button", "second result"); Freefall locates it. A ref from find (@t1) also works. Never write pixel coordinates.
   To fill a field: click @"the field", then type "text", then press enter if it should submit.
 - find(target): check whether an element exists and where; returns a ref like t1.
@@ -53,6 +65,7 @@ Tools:
 - task(op, text): op "delegate" hands long or multi-app jobs to the planner (it works while you keep talking; you get a note when it ends), "add" notes a task for later, "status" lists tasks, "stop" stops the delegated job.
 
 If a tool fails, fix it or tell the user in a few words. If the user corrects you, follow the correction. Spelled letters ("J E V") mean that exact word."""
+LIVE_PROMPT = live_prompt(local_platform())  # a client that names no platform
 
 ACT_LINE_LIMIT = 12
 OUT_RATE = 24_000  # the agent's voice, PCM16 mono, to the client
@@ -126,6 +139,10 @@ REF = re.compile(r'(?:(?<=^)|(?<=[\s(,]))@(?:"([^"]+)"|\'([^\']+)\'|(t\d+)\b)')
 # word right after it: `point "instruction"` is text and stays verbatim.
 REF_VERBS = POINTER | {"point"}
 RAW_TOLERANCE_PX = 16
+# What an MCP driver reads back (Session live_status): the newest entries
+# only, each tool result cut to this many characters.
+LOG_LIMIT = 200
+LOG_RESULT_CHARS = 600
 
 
 @dataclass
@@ -313,10 +330,21 @@ class LiveAgent:
         # Set by a spoken "stop" until the user speaks again: the agent's
         # voice is dropped and its tool calls (duplex ones come late) refused.
         self.heard_stop = False
+        # Bounded log for a driver without the client's bubble (MCP): final
+        # transcripts, typed turns, tool calls with results, delegate notes.
+        self.log: deque[dict[str, Any]] = deque(maxlen=LOG_LIMIT)
+        self.log_seq = 0
+        # A typed turn or a tool result went to the model and its turn has
+        # not completed yet: the model is still working on it.
+        self.awaiting = False
+        # The task of the typed turn in progress, and where each typed turn
+        # starts in the log.
+        self.turn: int | None = None
+        self.turn_seqs: dict[int, int] = {}
 
     # ---------------------------------------------------------------- lifecycle
     async def start(self) -> None:
-        await self.backend.connect(LIVE_PROMPT, TOOLS)
+        await self.backend.connect(live_prompt(resolve_platform(getattr(self.s, "platform", None))), TOOLS)
         self.metrics.started_t = self.s.clock.now()
         self.loops = [
             asyncio.create_task(self._events()),
@@ -326,6 +354,7 @@ class LiveAgent:
 
     async def close(self) -> None:
         self.closed = True
+        self.end_turn(stopped=True)
         self.cancel_tools()
         # A provider disconnect initiates shutdown from the event loop task itself.
         others = [t for t in self.loops if t is not asyncio.current_task()]
@@ -489,6 +518,7 @@ class LiveAgent:
             self.user_text = (self.user_text + ev.text) if not ev.final else ev.text
             self.trace.append({"t": round(s.clock.now(), 3), "user": self.user_text[-200:]})
             await s.emit("live.transcript", role="user", text=self.user_text[-400:], final=ev.final)
+            self.note_heard(ev)
             if ev.final and self.duplex and is_stop(ev.text):
                 await self._spoken_stop()
         elif ev.kind == "transcript_out":
@@ -520,11 +550,15 @@ class LiveAgent:
             if self.agent_text.strip():
                 self.trace.append({"t": round(s.clock.now(), 3), "agent": self.agent_text[-200:]})
                 await s.emit("live.transcript", role="agent", text=self.agent_text[-400:], final=True)
+                self.note("agent", text=self.agent_text[-400:])
             self.agent_text = ""
+            self.awaiting = False
+            self._turn_answered()
         elif ev.kind == "usage" and ev.usage:
             self.metrics.usage.add(ev.usage)
         elif ev.kind == "error":
             self.metrics.errors.append(ev.text[:200])
+            self.note("error", text=ev.text[:200])
 
     async def _barge_in(self) -> None:
         """The user started talking on a full-duplex backend, which sends no
@@ -591,6 +625,15 @@ class LiveAgent:
         self.trace.append(
             {"t": round(t0, 3), "ms": round((done - t0) * 1000), "tool": ev.name, "args": ev.args, "result": result}
         )
+        self.note(
+            "tool",
+            name=ev.name,
+            args=ev.args,
+            ok=bool(result.get("ok", True)),
+            ms=round((done - t0) * 1000),
+            result=json.dumps(result, default=str)[:LOG_RESULT_CHARS],
+        )
+        self.awaiting = True  # the model answers the result
         await self._reply(ev, result)
 
     async def _reply(self, ev: LiveEvent, result: dict) -> None:
@@ -796,7 +839,75 @@ class LiveAgent:
             await asyncio.gather(job, return_exceptions=True)
         d = self.s.describe(self.s.tasks.get(task_id))
         note = (d.get("notes") or [""])[-1]
+        self.note("delegate", task_id=task_id, state=d["state"], text=note[:400])
+        self.awaiting = True  # the model answers the note: a typed task stays busy until it has
         await self.backend.send_text(f"[Freefall note] Delegated task #{task_id} ended ({d['state']}): {note}"[:500])
+
+    # -------------------------------------------------------------- driver (MCP)
+    # An MCP driver (freefall_run_task with live) has no microphone and no
+    # bubble: its request goes in as a typed turn tracked as a task, and
+    # task_status reads the turn back from a bounded log.
+    def note(self, kind: str, **data: Any) -> None:
+        self.log_seq += 1
+        self.log.append({"seq": self.log_seq, "t": round(self.s.clock.now(), 3), "kind": kind, **data})
+
+    def note_heard(self, ev: LiveEvent) -> None:
+        if ev.final:
+            self.note("user", text=ev.text[-400:])
+
+    def check_typed(self) -> None:
+        """Refuse a typed turn before a task exists for it."""
+        if self.duplex:
+            # The duplex model takes no text turns (interactions.py).
+            raise ValueError(f"{self.backend.name} takes no typed turns; use a Live model that does")
+        if self.turn is not None:
+            raise ValueError(f"busy: Live is still on task {self.turn}; poll it or stop it first")
+
+    async def say(self, text: str, task_id: int) -> None:
+        """Task `task_id` as a typed turn, as if the user had said it. It ends
+        when the model has answered and no tool call it made is running."""
+        self.check_typed()
+        self.heard_stop = False  # a new request, like the user speaking again
+        self.note("user", text=text, typed=True, task_id=task_id)
+        # Bounded like the log: a turn whose start has left the log has no entries left.
+        oldest = self.log[0]["seq"]
+        self.turn_seqs = {k: v for k, v in self.turn_seqs.items() if v >= oldest}
+        self.turn_seqs[task_id] = self.log_seq
+        self.turn, self.awaiting = task_id, True
+        try:
+            await self.backend.send_text(text)
+        except Exception:
+            self.turn, self.awaiting = None, False
+            raise
+
+    def _turn_answered(self) -> None:
+        if not self.tasks:
+            self.end_turn()
+
+    def end_turn(self, stopped: bool = False) -> None:
+        """The typed turn's task is done: answered, or stopped (Stop, Live closed)."""
+        task_id, self.turn = self.turn, None
+        if task_id is None:
+            return
+        self.note("end", task_id=task_id, stopped=stopped)
+        if stopped:
+            self.s.stopped.add(task_id)
+        self.s.tasks.done(task_id)
+
+    def turn_report(self, task_id: int, limit: int | None = None) -> dict[str, Any]:
+        """What a driver reads for one typed task: the Live model, whether it
+        is still on it, and the log entries from its turn up to the next typed
+        turn (the newest LOG_LIMIT kept; `limit`: only the newest of them)."""
+        first = self.turn_seqs.get(task_id)
+        nxt = min((v for v in self.turn_seqs.values() if first is not None and v > first), default=None)
+        events = [e for e in self.log if first is not None and first <= e["seq"] and (nxt is None or e["seq"] < nxt)]
+        return {
+            "provider": self.backend.name,
+            "on": not self.closed,
+            "busy": self.turn == task_id,
+            "running_tools": len(self.tasks) if self.turn == task_id else 0,
+            "events": events[-limit:] if limit else events,
+        }
 
     # ----------------------------------------------------------------- report
     def summary(self) -> dict[str, Any]:
