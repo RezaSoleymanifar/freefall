@@ -1695,7 +1695,6 @@ class Session:
                 # Live act/draw/delegate tools, not the one calling stop (the
                 # Live `task stop` tool runs this and must finish it).
                 tools = self.live.cancel_tools()
-                self.live.end_turn(stopped=True)
             self.fresh_after = self.clock.now()
             for job in (self.transcription, self.job):
                 if job and not job.done() and job != asyncio.current_task():

@@ -354,7 +354,6 @@ class LiveAgent:
 
     async def close(self) -> None:
         self.closed = True
-        self.end_turn(stopped=True)
         self.cancel_tools()
         # A provider disconnect initiates shutdown from the event loop task itself.
         others = [t for t in self.loops if t is not asyncio.current_task()]
@@ -367,7 +366,8 @@ class LiveAgent:
         """Cancel the running tool calls and return them, so a caller can wait
         until they have let go of the session. The calling task is left
         alone: `task stop` is itself a tool and has to finish Session.stop
-        and send its reply."""
+        and send its reply. A typed task in progress ends as stopped."""
+        self.end_turn(stopped=True)
         caller = asyncio.current_task()
         cancelled = [t for t in list(self.tasks) if t is not caller and not t.done()]
         for t in cancelled:
