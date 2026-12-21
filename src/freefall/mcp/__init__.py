@@ -136,7 +136,9 @@ def build(bridge=None, host="127.0.0.1", port=8766, *, http=False):
 
     @m.tool()
     async def freefall_observe():
-        """Return the latest JPEG, frame sequence, mode, label and task states."""
+        """Return the latest JPEG, frame sequence, mode, label, task states and the
+        accessibility element table (`#N role "name" @x,y` — the ids freefall_act's
+        element commands take in modes that need them)."""
         data = await bridge.call("observe")
         jpeg = data.pop("jpeg")
         return [

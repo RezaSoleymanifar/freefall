@@ -424,8 +424,9 @@ def test_local_observe_uses_capture_settings(monkeypatch):
     asyncio.run(run())
 
 
-def test_fallback_starts_capture_and_simulates(monkeypatch, tmp_path):
-    from freefall.mcp import Bridge
+def local_brain(monkeypatch, tmp_path):
+    """MCP with no brain running: the bridge's own local session, capturing
+    a fake 128x96 display."""
     from freefall.capture.capturer import Capturer
     from freefall.types import DisplayGeometry, Frame
 
@@ -442,6 +443,12 @@ def test_fallback_starts_capture_and_simulates(monkeypatch, tmp_path):
 
     monkeypatch.setattr(Capturer, "start", fake_start)
 
+
+def test_fallback_starts_capture_and_simulates(monkeypatch, tmp_path):
+    from freefall.mcp import Bridge
+
+    local_brain(monkeypatch, tmp_path)
+
     async def run():
         bridge = Bridge()
         try:
@@ -450,6 +457,62 @@ def test_fallback_starts_capture_and_simulates(monkeypatch, tmp_path):
             for mode in ("background", "drive"):
                 with pytest.raises(ValueError):
                     await bridge.call("set_mode", mode=mode)
+        finally:
+            await bridge.close()
+
+    asyncio.run(run())
+
+
+def test_observe_returns_the_element_table(monkeypatch, tmp_path):
+    """MCP observe hands the driver the same #N table the planner sees."""
+    from freefall.mcp import Bridge
+
+    local_brain(monkeypatch, tmp_path)
+
+    async def run():
+        bridge = Bridge()
+        try:
+            # A local session has no element source: no key, not an empty list
+            # an agent could read as "this app has no controls" (#1685).
+            assert "elements" not in (await bridge.call("observe"))
+            s = bridge.local
+            assert s is not None
+            s.local = False  # as a real client bound to one app reports
+            assert "elements" not in (await bridge.call("observe"))  # still no target app
+            s.target_app = "FixtureApp"
+            s.elements.receive(
+                {
+                    "table": "t0",
+                    "frame_seq": 0,
+                    "frame": [64, 48],
+                    "elements": [{"n": 1, "role": "AXButton", "x": 1, "y": 1, "w": 4, "h": 4}],
+                }
+            )
+            assert (await bridge.call("observe"))["elements"] == []  # a table for another frame size
+            s.elements.receive(
+                {
+                    "table": "t1",
+                    "frame_seq": 0,
+                    "frame": [128, 96],
+                    "elements": [
+                        {"n": 2, "role": "AXButton", "x": 10, "y": 10, "w": 20, "h": 10, "title": "Search"},
+                        # A secure field a buggy client sent anyway: never in the tool output.
+                        {
+                            "n": 3,
+                            "role": "AXTextField",
+                            "x": 10,
+                            "y": 40,
+                            "w": 60,
+                            "h": 10,
+                            "secure": True,
+                            "value": "hunter2",
+                        },
+                    ],
+                }
+            )
+            elements = (await bridge.call("observe"))["elements"]
+            assert elements == ['#2 button "Search" @20,15']
+            assert "hunter2" not in " ".join(elements)
         finally:
             await bridge.close()
 
