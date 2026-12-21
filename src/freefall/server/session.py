@@ -1543,6 +1543,17 @@ class Session:
                 detail = {"error": "live session closed"} if disconnected else {}
                 await self.emit("live.state", on=False, provider=agent.backend.name, **detail)
 
+    async def observed_elements(self, f):
+        """The element table the planner would see, for MCP observe: an agent
+        needs the #N ids to act in modes that take element commands only.
+        Only when a table can exist at all — a local session or one with no
+        target app reports no key, not an empty list an agent could read as
+        "this app has no controls" (#1685)."""
+        if not self.target_app or self.local:
+            return {}
+        table = await self.elements.wait_for(f.seq, f.width, f.height)
+        return {"elements": table.lines() if table else []}
+
     async def ax_query(self):
         """Actionable elements of the session's target app (only that app when
         one is set; the frontmost app only without a target), in frame px."""
@@ -1748,14 +1759,7 @@ class Session:
                     mode=self.mode,
                     tasks=await self.call("tasks"),
                 )
-                # The element table the planner would see: an MCP agent needs
-                # the #N ids to act in modes that take element commands only.
-                # Only when a table can exist at all — a local session or one
-                # with no target app reports no key, not an empty list an
-                # agent could read as "this app has no controls" (#1685).
-                if self.target_app and not self.local:
-                    table = await self.elements.wait_for(f.seq, f.width, f.height)
-                    out["elements"] = table.lines() if table else []
+                out.update(await self.observed_elements(f))
                 return out
             case "tasks":
                 return [self.describe_mcp(t) for t in self.tasks.list()]
