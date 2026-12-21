@@ -7,7 +7,7 @@ import os
 import sys
 from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import Literal
+from typing import Annotated, Literal
 
 from mcp.server.fastmcp import FastMCP
 from mcp.server.fastmcp.server import Settings
@@ -46,11 +46,13 @@ class LocalHTTP(FastMCP):
 
 
 class Decision(BaseModel):
-    name: str
-    kind: Literal["predicate", "choice", "score"]
-    instructions: str
-    options: list[str] | None = None
-    levels: int | None = Field(None, ge=2, le=10)
+    name: str = Field(description="Short key for this question; its answer carries the same name.")
+    kind: Literal["predicate", "choice", "score"] = Field(
+        description="predicate (probability it holds), choice (one of options) or score (0 to levels - 1)."
+    )
+    instructions: str = Field(description="The question about the screen, in plain words.")
+    options: list[str] | None = Field(None, description="The answers to pick from; required for kind choice.")
+    levels: int | None = Field(None, ge=2, le=10, description="Number of score levels, 2 to 10; for kind score.")
 
 
 class Bridge:
@@ -144,17 +146,36 @@ def build(bridge=None, host="127.0.0.1", port=8766, *, http=False):
 
     @m.tool()
     async def freefall_run_task(
-        text: str,
-        mode: Mode | None = None,
-        provider: str | None = None,
-        decider: str | None = None,
+        text: Annotated[str, Field(description="The task in plain words, e.g. 'Open Settings and turn on dark mode'.")],
+        mode: Annotated[
+            Mode | None,
+            Field(
+                description="Input mode for this task: dry-run, background, drive or guide. Omit for the current one."
+            ),
+        ] = None,
+        provider: Annotated[
+            str | None,
+            Field(
+                description="Planner model spec such as 'openrouter:vendor/model'; only one the brain's config allows. "
+                "Omit for its default."
+            ),
+        ] = None,
+        decider: Annotated[
+            str | None,
+            Field(
+                description="Decision model spec for safety and done checks; only one the brain's config allows. "
+                "Omit for its default."
+            ),
+        ] = None,
     ) -> dict:
         """Start a task in `mode`, or in the app's current mode (Background by default; dry-run
         without the app). Poll freefall_task_status with task_id. Drive needs explicit app consent."""
         return await bridge.call("run_task", text=text, mode=mode, provider=provider, decider=decider)
 
     @m.tool()
-    async def freefall_task_status(id: int) -> dict:
+    async def freefall_task_status(
+        id: Annotated[int, Field(description="The numeric task_id freefall_run_task returned.")],
+    ) -> dict:
         """Look up one task by the numeric task_id freefall_run_task returned, as `id`: its state,
         notes and outcome ("needs_input" when it ended on a question for the user,
         "completed", "stopped", or null while running). Treat the id as an opaque number. After a reconnect, a brain restart
@@ -171,12 +192,19 @@ def build(bridge=None, host="127.0.0.1", port=8766, *, http=False):
         return await bridge.call("tasks")
 
     @m.tool()
-    async def freefall_act(lines: list[str]) -> list[str]:
+    async def freefall_act(
+        lines: Annotated[
+            list[str],
+            Field(description='Command lines run in order, e.g. "click 412 300" then "press enter" (JPEG pixels).'),
+        ],
+    ) -> list[str]:
         """Run validated command lines in order through safety in the current mode. Coordinates are JPEG pixels."""
         return await bridge.call("act", lines=lines)
 
     @m.tool()
-    async def freefall_point(instruction: str) -> list[str]:
+    async def freefall_point(
+        instruction: Annotated[str, Field(description='One short mouse step in words, e.g. Click the "Apply" button.')],
+    ) -> list[str]:
         """Hand one short mouse step, e.g. 'Click the "Apply" button', to the pointer lane (Dexter).
         Its clicks, moves and scrolls run through safety in the current mode. Needs FREEFALL_POINTER
         and a client capturing one target app."""
@@ -189,7 +217,12 @@ def build(bridge=None, host="127.0.0.1", port=8766, *, http=False):
         return await bridge.call("act", lines=[f'point "{quoted}"'])
 
     @m.tool()
-    async def freefall_decide(questions: list[Decision]) -> list[dict]:
+    async def freefall_decide(
+        questions: Annotated[
+            list[Decision],
+            Field(description="Questions about the current screen, answered together from the newest frames."),
+        ],
+    ) -> list[dict]:
         """Ask predicate, choice (options) or score (levels) questions about the screen without acting."""
         return await bridge.call("decide", questions=[q.model_dump() for q in questions])
 
@@ -199,7 +232,9 @@ def build(bridge=None, host="127.0.0.1", port=8766, *, http=False):
         return await bridge.call("stop")
 
     @m.tool()
-    async def freefall_set_mode(mode: Mode) -> dict:
+    async def freefall_set_mode(
+        mode: Annotated[Mode, Field(description="Input mode to switch to: dry-run, background, drive or guide.")],
+    ) -> dict:
         """Select a supported input mode while idle. Only the app can grant drive consent."""
         return await bridge.call("set_mode", mode=mode)
 

@@ -356,6 +356,12 @@ def test_sdk_tools():
         ):
             tools = (await c.list_tools()).tools
             assert len(tools) == 9 and all(t.description and t.inputSchema for t in tools)
+            # Every argument says what it takes: an agent reads only the schema.
+            for t in tools:
+                schemas = [t.inputSchema, *t.inputSchema.get("$defs", {}).values()]
+                for schema in schemas:
+                    for name, prop in schema.get("properties", {}).items():
+                        assert prop.get("description"), f"{t.name}: {name} has no description"
             assert (await c.call_tool("freefall_observe", {})).content[1].mimeType == "image/jpeg"
             assert (await c.call_tool("freefall_set_mode", {"mode": "drive"})).isError
             q = dict(name="ok", kind="predicate", instructions="Ready?")
