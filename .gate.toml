@@ -1,0 +1,3 @@
+# The merge gate's per-repo settings (bin/gate in ~/box).
+[hosted]
+none = "public: GitHub's machines are free for it, and the merge gate runs its Python tests on the box; its macOS and Windows runs have no other machine"
